@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# grepai-ensure-watch — lazy self-heal for the grepai watcher.
+#
+# Run before a search so the index is fresh at search time. For the current repo
+# it ensures a watcher is running: starts one if down, revives a stale pidfile,
+# and restarts a hung watcher (one whose index has stopped keeping up with file
+# changes). It probes the embedding/rerank gateway ONCE; if unreachable it prints
+# a GREPAI-ALERT line to stderr (so the agent can notify the operator) and skips
+# reviving (a fresh watcher couldn't embed anyway — no point thrashing).
+#
+# It NEVER fails the caller: every path exits 0 so the search proceeds against the
+# existing index. Search does not need a live watcher — the watcher only keeps the
+# index fresh.
+#
+# Env:
+#   GREPAI_NO_AUTO_WATCH=1      disable entirely (no-op)
+#   GREPAI_WATCH_STALE_SECS=N   hang threshold in seconds (default 60)
+#   GREPAI_WATCH_WAIT_READY=1   after starting a watcher, wait for its .ready marker
+#   GREPAI_RERANK_ENDPOINT / GREPAI_EMBED_ENDPOINT   used to derive the gateway probe
+#   GREPAI_API_KEY              sent on the probe (reachability only)
+set -uo pipefail   # NOT -e: never abort the caller's search
+
+[[ "${GREPAI_NO_AUTO_WATCH:-0}" == "1" ]] && exit 0
+[[ -d .grepai ]] || exit 0   # not a grepai repo; nothing to do
+
+# Self-sufficient config load — works whether called via grepai-rerank or directly.
+# The watcher daemon requires OPENAI_API_KEY specifically (not GREPAI_API_KEY).
+ENV_FILE="${GREPAI_ENV_FILE:-$HOME/.config/grepai/embedding.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+if [[ -z "${OPENAI_API_KEY:-}" && -n "${GREPAI_API_KEY:-}" ]]; then
+  export OPENAI_API_KEY="$GREPAI_API_KEY"
+fi
+
+GREPAI_BIN="${GREPAI_BIN:-$(command -v grepai-safe || command -v grepai || true)}"
+[[ -n "$GREPAI_BIN" ]] || exit 0
+
+STALE_SECS="${GREPAI_WATCH_STALE_SECS:-60}"
+
+# --- gateway probe --------------------------------------------------------
+gateway_base() {
+  local ep="${GREPAI_RERANK_ENDPOINT:-${GREPAI_EMBED_ENDPOINT:-http://localhost:4000/v1}}"
+  printf '%s' "$ep" | sed -E 's#(https?://[^/]+).*#\1#'
+}
+
+gateway_up() {
+  curl -s -o /dev/null -m 3 \
+    -H "Authorization: Bearer ${GREPAI_API_KEY:-}" \
+    "$(gateway_base)/v1/models" 2>/dev/null
+}
+
+GATEWAY_OK=1
+if ! gateway_up; then
+  GATEWAY_OK=0
+  echo "GREPAI-ALERT: embedding/rerank gateway $(gateway_base) unreachable — index cannot refresh and rerank falls back to native order; results may be stale." >&2
+fi
+
+# --- current watcher status ----------------------------------------------
+# `grepai watch --status` prints "Status: running\nPID: N\n..." or "Status: not running".
+status_out="$("$GREPAI_BIN" watch --status 2>/dev/null || true)"
+pid="$(printf '%s' "$status_out" | grep -oE 'PID:[[:space:]]*[0-9]+' | grep -oE '[0-9]+' | head -1)"
+running=0
+printf '%s' "$status_out" | grep -qE '^Status:[[:space:]]+running([[:space:]]|$)' && running=1
+# A "running" status whose PID is actually dead = stale/zombie pidfile -> treat as down.
+if [[ "$running" -eq 1 && -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+  running=0
+fi
+
+wait_ready() {
+  local logs="${XDG_STATE_HOME:-$HOME/.local/state}/grepai/logs"
+  local i=0
+  while (( i < 30 )); do
+    if find "$logs" -maxdepth 1 -name '*.ready' -newermt '-4 seconds' -print -quit 2>/dev/null | grep -q .; then
+      return 0
+    fi
+    sleep 1; i=$(( i + 1 ))
+  done
+}
+
+revive() {  # $1 = short reason for the stderr note
+  [[ "$GATEWAY_OK" -eq 1 ]] || return 0   # can't index with the gateway down
+  if [[ "$running" -eq 1 ]]; then
+    timeout 5 "$GREPAI_BIN" watch --stop >/dev/null 2>&1 || true
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+  else
+    "$GREPAI_BIN" watch --stop >/dev/null 2>&1 || true   # clear any stale pidfile
+  fi
+  "$GREPAI_BIN" watch --background >/dev/null 2>&1 || true
+  echo "grepai-ensure-watch: restarted watcher (${1:-recovery})" >&2
+  [[ "${GREPAI_WATCH_WAIT_READY:-0}" == "1" ]] && wait_ready || true
+}
+
+if [[ "$running" -eq 0 ]]; then
+  revive "was not running"
+elif [[ -f .grepai/index.gob ]]; then
+  # Hang check: is any source file newer than the index yet older than the stale
+  # threshold? A healthy watcher would have indexed it by now, so this signals the
+  # watcher is alive-but-stuck (best-effort; gateway-down was already handled above).
+  reffile="$(mktemp 2>/dev/null || echo /tmp/.grepai-ref.$$)"
+  touch -d "@$(( $(date +%s) - STALE_SECS ))" "$reffile" 2>/dev/null \
+    || touch -d "-${STALE_SECS} seconds" "$reffile" 2>/dev/null || true
+  stale_hit="$(find . \( -path ./.grepai -o -path ./.git -o -path ./node_modules \) -prune -o \
+      -type f -newer .grepai/index.gob ! -newer "$reffile" -print -quit 2>/dev/null)"
+  rm -f "$reffile"
+  [[ -n "$stale_hit" ]] && revive "index stale >${STALE_SECS}s while running"
+fi
+
+exit 0

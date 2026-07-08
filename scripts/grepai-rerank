@@ -20,4 +20,13 @@ if [[ -z "${OPENAI_API_KEY:-}" && -n "${GREPAI_API_KEY:-}" ]]; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+# Lazy self-heal: keep the index fresh at search time by ensuring the watcher is
+# alive. Best-effort — ensure-watch always exits 0, and a stale index still
+# searches fine, so this never blocks discovery. It also emits GREPAI-ALERT on
+# stderr if the embedding/rerank gateway is unreachable.
+if [[ "${GREPAI_NO_AUTO_WATCH:-0}" != "1" ]]; then
+  "$SCRIPT_DIR/grepai-ensure-watch" || true
+fi
+
 exec "$SCRIPT_DIR/grepai_rerank.py" "$@"

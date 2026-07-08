@@ -34,18 +34,38 @@ exported). `dimensions` is intentionally omitted — 4096 is native to the model
 
 ## Build and maintain the index
 
-grepai ships its own background daemon; there is nothing to wrap.
-
-```bash
-grepai watch --background        # initial scan + index, then watches for changes
-grepai watch --status            # is the watcher running? indexing progress
-grepai watch --stop              # stop the watcher
-grepai status                    # files indexed, chunk count, index size, provider
-```
+Indexing is **automatic**: each `grepai-rerank` search runs `grepai-ensure-watch`,
+which starts the watcher if it is down, revives a stale/zombie watcher, and
+restarts a hung one. So after `grepai-setup` you can just search — the first
+search brings the watcher up and it stays up, keeping the index fresh.
 
 The watcher skips unchanged files by mtime, debounces rapid edits (500 ms), and
 does atomic updates. Logs land in `~/.local/state/grepai/logs/` (not rotated —
 truncate or logrotate periodically).
+
+### Manual control (if you want it)
+
+grepai's own daemon controls still work directly:
+
+```bash
+grepai watch --background        # start watcher (initial scan + live updates)
+grepai watch --status            # is the watcher running?
+grepai watch --stop              # stop the watcher
+grepai status                    # files indexed, chunk count, index size, provider
+```
+
+### Self-heal behavior
+
+`grepai-ensure-watch` (run automatically before each search):
+
+- **down / zombie pidfile** → starts a fresh watcher.
+- **hung** (index older than the newest edit by more than `GREPAI_WATCH_STALE_SECS`,
+  default 60s, while the process claims to be running) → stop/kill + restart.
+- **gateway unreachable** → prints a `GREPAI-ALERT:` line and *skips* reviving
+  (a fresh watcher couldn't embed anyway). Search still runs on the existing index.
+
+It always exits 0 — a failed heal never blocks discovery. Disable with
+`GREPAI_NO_AUTO_WATCH=1`.
 
 ## Overriding endpoints
 

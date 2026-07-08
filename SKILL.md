@@ -40,13 +40,39 @@ Use `--json` when the result will be consumed by another tool:
 4. If results are sparse, increase `--candidates` or use a more concrete query
    that includes known identifiers.
 5. If grepai is not initialized in the repo (no `.grepai/` directory), run the
-   setup helper, then build the index:
+   setup helper once:
 
    ```bash
    ~/.claude/skills/grepai-code-search/scripts/grepai-setup
-   grepai watch --background        # initial index + live updates
-   grepai watch --status            # check indexing progress
    ```
+
+   You do **not** need to start `grepai watch` yourself — `grepai-rerank`
+   self-heals the watcher on every search (see below).
+
+## Index freshness (automatic)
+
+Each `grepai-rerank` call runs a fast pre-flight (`grepai-ensure-watch`) that
+keeps the index fresh at search time: it starts the watcher if it is down,
+revives a stale/zombie watcher, and restarts a hung one (index no longer keeping
+up with edits). This is best-effort and never blocks the search — if the watcher
+can't be revived, the search still runs against the existing index (possibly
+stale). Disable with `GREPAI_NO_AUTO_WATCH=1`.
+
+### Operator alerts — ACT ON THESE
+
+If any grepai command prints a line beginning with `GREPAI-ALERT:`, the
+embedding/rerank gateway is unreachable. When that happens, the index cannot
+refresh and reranking falls back to keyword order, so results may be stale.
+
+**You MUST surface a brief operator notice at the END of your response for that
+turn** — e.g.:
+
+> ⚠️ Heads-up: the grepai embedding/rerank gateway was unreachable this turn, so
+> code search used a possibly-stale index and reranking fell back to keyword
+> order. The index won't refresh until the gateway is back.
+
+Only do this on turns where you actually ran grepai and saw the `GREPAI-ALERT:`
+line. Do not fabricate the warning otherwise.
 
 ## Search Guidance
 
@@ -96,6 +122,14 @@ GREPAI_RERANK_MODEL=bge-reranker-v2-m3
 GREPAI_EMBED_ENDPOINT=http://<gateway-host>:<port>/v1   # used by grepai-setup
 GREPAI_EMBED_MODEL=qwen3-embedding-8b
 GREPAI_BIN=/path/to/grepai-safe                         # optional: override search binary
+```
+
+Watcher self-heal knobs (optional):
+
+```bash
+GREPAI_NO_AUTO_WATCH=1          # disable the automatic watcher pre-flight
+GREPAI_WATCH_STALE_SECS=60      # hang threshold: index lagging edits by more than this
+GREPAI_WATCH_WAIT_READY=1       # after (re)starting a watcher, wait for its initial scan
 ```
 
 See `reference/setup.md` for the full initialization recipe and index management.
