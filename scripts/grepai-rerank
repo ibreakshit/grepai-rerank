@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# grepai-rerank — semantic code search with reranking.
+#
+# Sources the shared embedding env (API key + optional endpoint overrides), then
+# execs the sibling grepai_rerank.py. Self-contained: resolves its own directory
+# through symlinks, so it works whether called by absolute path or via a PATH
+# symlink. Depends only on this skill dir + the grepai/grepai-safe binary on PATH.
+set -euo pipefail
+
+ENV_FILE="${GREPAI_ENV_FILE:-$HOME/.config/grepai/embedding.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+if [[ -z "${OPENAI_API_KEY:-}" && -n "${GREPAI_API_KEY:-}" ]]; then
+  export OPENAI_API_KEY="$GREPAI_API_KEY"
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+exec "$SCRIPT_DIR/grepai_rerank.py" "$@"

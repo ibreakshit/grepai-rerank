@@ -1,0 +1,13 @@
+# Secrets / local config — never publish
+*.env
+embedding.env
+
+# Internal design notes (kept local only)
+DESIGN.md
+
+# grepai per-repo index (should never be committed here anyway)
+.grepai/
+
+# Python
+__pycache__/
+*.pyc

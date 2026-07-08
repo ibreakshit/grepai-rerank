@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# grepai-setup — initialize grepai in the current repo, pointed at the local
+# embedding endpoint.
+#
+# grepai's own `init` flags cannot express a custom endpoint (the openai provider
+# defaults to https://api.openai.com/v1), so this runs `grepai init` and then
+# patches embedder.endpoint in .grepai/config.yaml. Everything else grepai emits
+# (provider/model/parallelism/store/chunking/search.boost/...) is already correct
+# and is left untouched. The API key is supplied from the environment, never
+# written to the config file.
+#
+# Usage: grepai-setup [--force]
+#   --force   reinitialize even if .grepai/config.yaml already exists
+set -euo pipefail
+
+FORCE=0
+for arg in "$@"; do
+  case "$arg" in
+    -f|--force) FORCE=1 ;;
+    -h|--help)
+      grep '^#' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) echo "grepai-setup: unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+# Load shared config (endpoint + model overrides) from the env file if present.
+ENV_FILE="${GREPAI_ENV_FILE:-$HOME/.config/grepai/embedding.env}"
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+ENDPOINT="${GREPAI_EMBED_ENDPOINT:-http://localhost:4000/v1}"
+MODEL="${GREPAI_EMBED_MODEL:-qwen3-embedding-8b}"
+GREPAI_BIN="${GREPAI_BIN:-$(command -v grepai-safe || command -v grepai || true)}"
+
+if [[ -z "$GREPAI_BIN" ]]; then
+  echo "grepai-setup: no grepai/grepai-safe binary on PATH" >&2
+  exit 1
+fi
+
+if [[ -f .grepai/config.yaml && "$FORCE" -ne 1 ]]; then
+  echo "grepai already initialized here (.grepai/config.yaml). Use --force to reinitialize."
+  exit 0
+fi
+
+[[ "$FORCE" -eq 1 ]] && rm -rf .grepai
+
+"$GREPAI_BIN" init -p openai -m "$MODEL" -b gob --yes
+
+python3 - "$ENDPOINT" <<'PY'
+import sys
+
+endpoint = sys.argv[1]
+path = ".grepai/config.yaml"
+with open(path, "r", encoding="utf-8") as handle:
+    lines = handle.readlines()
+
+out = []
+in_embedder = False
+patched = False
+for line in lines:
+    # A top-level key has no leading whitespace and ends the previous block.
+    if line.strip() and not line[0].isspace():
+        in_embedder = line.strip() == "embedder:"
+    if in_embedder and line.lstrip().startswith("endpoint:"):
+        indent = line[: len(line) - len(line.lstrip())]
+        out.append(f"{indent}endpoint: {endpoint}\n")
+        patched = True
+        continue
+    out.append(line)
+
+if not patched:
+    # embedder block had no endpoint line; insert one right after `embedder:`.
+    rebuilt = []
+    for line in out:
+        rebuilt.append(line)
+        if line.strip() == "embedder:":
+            rebuilt.append(f"    endpoint: {endpoint}\n")
+    out = rebuilt
+
+with open(path, "w", encoding="utf-8") as handle:
+    handle.writelines(out)
+
+print(f"patched embedder.endpoint -> {endpoint}")
+PY
+
+echo
+echo "grepai initialized. Next: build the index with"
+echo "    grepai watch --background      # then: grepai watch --status"
