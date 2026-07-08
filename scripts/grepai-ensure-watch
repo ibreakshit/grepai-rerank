@@ -89,9 +89,21 @@ revive() {  # $1 = short reason for the stderr note
   else
     "$GREPAI_BIN" watch --stop >/dev/null 2>&1 || true   # clear any stale pidfile
   fi
-  "$GREPAI_BIN" watch --background >/dev/null 2>&1 || true
+  # Start detached. `grepai watch --background` spawns the daemon and then polls for
+  # a readiness marker for up to 30s (cli/watch.go startupTimeout); on a cold/slow
+  # index that poll blocks the caller the whole time. The daemon is already spawned
+  # before the poll, so detach the launcher (setsid) and return immediately — unless
+  # the caller explicitly opts into waiting via GREPAI_WATCH_WAIT_READY.
+  if [[ "${GREPAI_WATCH_WAIT_READY:-0}" == "1" ]]; then
+    "$GREPAI_BIN" watch --background >/dev/null 2>&1 || true
+    wait_ready || true
+  elif command -v setsid >/dev/null 2>&1; then
+    setsid "$GREPAI_BIN" watch --background </dev/null >/dev/null 2>&1 &
+  else
+    "$GREPAI_BIN" watch --background </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+  fi
   echo "grepai-ensure-watch: restarted watcher (${1:-recovery})" >&2
-  [[ "${GREPAI_WATCH_WAIT_READY:-0}" == "1" ]] && wait_ready || true
 }
 
 if [[ "$running" -eq 0 ]]; then

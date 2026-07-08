@@ -21,12 +21,18 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 
-# Lazy self-heal: keep the index fresh at search time by ensuring the watcher is
-# alive. Best-effort — ensure-watch always exits 0, and a stale index still
-# searches fine, so this never blocks discovery. It also emits GREPAI-ALERT on
-# stderr if the embedding/rerank gateway is unreachable.
+# Search FIRST, against the existing index. On a slow embedding endpoint the query
+# embedding shares the gateway with any indexing scan, so running the search before
+# we start/revive the watcher keeps this search from competing with a scan it would
+# otherwise kick off. The watcher's scan never finishes before the search anyway, so
+# no freshness is lost by deferring it.
+rc=0
+"$SCRIPT_DIR/grepai_rerank.py" "$@" || rc=$?
+
+# Then lazily self-heal the watcher for NEXT time — best-effort, never affects this
+# search's output or exit code. Emits GREPAI-ALERT on stderr if the gateway is down.
 if [[ "${GREPAI_NO_AUTO_WATCH:-0}" != "1" ]]; then
   "$SCRIPT_DIR/grepai-ensure-watch" || true
 fi
 
-exec "$SCRIPT_DIR/grepai_rerank.py" "$@"
+exit "$rc"

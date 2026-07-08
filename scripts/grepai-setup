@@ -1,16 +1,24 @@
 #!/usr/bin/env bash
 # grepai-setup — initialize grepai in the current repo, pointed at the local
-# embedding endpoint.
+# embedding endpoint and tuned for it.
 #
 # grepai's own `init` flags cannot express a custom endpoint (the openai provider
 # defaults to https://api.openai.com/v1), so this runs `grepai init` and then
-# patches embedder.endpoint in .grepai/config.yaml. Everything else grepai emits
-# (provider/model/parallelism/store/chunking/search.boost/...) is already correct
-# and is left untouched. The API key is supplied from the environment, never
-# written to the config file.
+# patches the embedder block in .grepai/config.yaml:
+#   - endpoint    -> the local gateway
+#   - parallelism -> 1 (slow, throughput-bound endpoints don't benefit from
+#                    concurrent batches — it just splits throughput and risks the
+#                    embedder client timeout)
+#   - batch_size  -> 20 (chunks per embedding request; keeps each request under the
+#                    60s client timeout. REQUIRES the patched grepai that adds the
+#                    batch_size config option (upstream PR yoanbernabeu/grepai#274).
+#                    Stock grepai ignores this key.)
+# The API key is supplied from the environment, never written to the config file.
 #
 # Usage: grepai-setup [--force]
 #   --force   reinitialize even if .grepai/config.yaml already exists
+# Env overrides: GREPAI_EMBED_ENDPOINT, GREPAI_EMBED_MODEL,
+#                GREPAI_EMBED_PARALLELISM (default 1), GREPAI_EMBED_BATCH_SIZE (default 20)
 set -euo pipefail
 
 FORCE=0
@@ -24,7 +32,7 @@ for arg in "$@"; do
   esac
 done
 
-# Load shared config (endpoint + model overrides) from the env file if present.
+# Load shared config (endpoint + model + binary overrides) from the env file if present.
 ENV_FILE="${GREPAI_ENV_FILE:-$HOME/.config/grepai/embedding.env}"
 if [[ -f "$ENV_FILE" ]]; then
   set -a
@@ -35,6 +43,8 @@ fi
 
 ENDPOINT="${GREPAI_EMBED_ENDPOINT:-http://localhost:4000/v1}"
 MODEL="${GREPAI_EMBED_MODEL:-qwen3-embedding-8b}"
+PARALLELISM="${GREPAI_EMBED_PARALLELISM:-1}"
+BATCH_SIZE="${GREPAI_EMBED_BATCH_SIZE:-20}"
 GREPAI_BIN="${GREPAI_BIN:-$(command -v grepai-safe || command -v grepai || true)}"
 
 if [[ -z "$GREPAI_BIN" ]]; then
@@ -51,43 +61,48 @@ fi
 
 "$GREPAI_BIN" init -p openai -m "$MODEL" -b gob --yes
 
-python3 - "$ENDPOINT" <<'PY'
+python3 - "$ENDPOINT" "$PARALLELISM" "$BATCH_SIZE" <<'PY'
 import sys
 
-endpoint = sys.argv[1]
+endpoint, parallelism, batch_size = sys.argv[1], sys.argv[2], sys.argv[3]
+vals = {"endpoint": endpoint, "parallelism": parallelism, "batch_size": batch_size}
 path = ".grepai/config.yaml"
 with open(path, "r", encoding="utf-8") as handle:
     lines = handle.readlines()
 
+INDENT = "    "
 out = []
 in_embedder = False
-patched = False
+seen = {k: False for k in vals}
+
+def flush_missing(dst):
+    for key in ("endpoint", "parallelism", "batch_size"):
+        if not seen[key]:
+            dst.append(f"{INDENT}{key}: {vals[key]}\n")
+
 for line in lines:
-    # A top-level key has no leading whitespace and ends the previous block.
+    # A top-level key (no leading whitespace) ends the previous block.
     if line.strip() and not line[0].isspace():
+        if in_embedder:
+            flush_missing(out)  # embedder block just ended; add any missing keys
         in_embedder = line.strip() == "embedder:"
-    if in_embedder and line.lstrip().startswith("endpoint:"):
-        indent = line[: len(line) - len(line.lstrip())]
-        out.append(f"{indent}endpoint: {endpoint}\n")
-        patched = True
-        continue
+    if in_embedder:
+        key = line.lstrip().split(":", 1)[0] if ":" in line else ""
+        if key in vals:
+            out.append(f"{INDENT}{key}: {vals[key]}\n")
+            seen[key] = True
+            continue
     out.append(line)
 
-if not patched:
-    # embedder block had no endpoint line; insert one right after `embedder:`.
-    rebuilt = []
-    for line in out:
-        rebuilt.append(line)
-        if line.strip() == "embedder:":
-            rebuilt.append(f"    endpoint: {endpoint}\n")
-    out = rebuilt
+if in_embedder:  # embedder was the last block in the file
+    flush_missing(out)
 
 with open(path, "w", encoding="utf-8") as handle:
     handle.writelines(out)
 
-print(f"patched embedder.endpoint -> {endpoint}")
+print(f"patched embedder: endpoint={endpoint} parallelism={parallelism} batch_size={batch_size}")
 PY
 
 echo
-echo "grepai initialized. Next: build the index with"
-echo "    grepai watch --background      # then: grepai watch --status"
+echo "grepai initialized. Index it with a search (the skill self-heals the watcher),"
+echo "or manually:  grepai watch --background"
