@@ -3,7 +3,7 @@
 # embedding endpoint and tuned for it.
 #
 # grepai's own `init` flags cannot express a custom endpoint (the openai provider
-# defaults to https://api.openai.com/v1), so this runs `grepai init` and then
+# defaults to https://api.openai.com/v1), so this runs `grepai init --engine v2` and then
 # patches the embedder block in .grepai/config.yaml:
 #   - endpoint    -> the local gateway
 #   - parallelism -> 1 (slow, throughput-bound endpoints don't benefit from
@@ -42,7 +42,7 @@ if [[ -f "$ENV_FILE" ]]; then
 fi
 
 ENDPOINT="${GREPAI_EMBED_ENDPOINT:-http://localhost:4000/v1}"
-MODEL="${GREPAI_EMBED_MODEL:-qwen3-embedding-8b}"
+MODEL="${GREPAI_EMBED_MODEL:-qwen3-embedding-4b}"
 PARALLELISM="${GREPAI_EMBED_PARALLELISM:-1}"
 BATCH_SIZE="${GREPAI_EMBED_BATCH_SIZE:-20}"
 GREPAI_BIN="${GREPAI_BIN:-$(command -v grepai-safe || command -v grepai || true)}"
@@ -59,7 +59,7 @@ fi
 
 [[ "$FORCE" -eq 1 ]] && rm -rf .grepai
 
-"$GREPAI_BIN" init -p openai -m "$MODEL" -b gob --yes
+"$GREPAI_BIN" init -p openai -m "$MODEL" -b gob --engine v2 --yes
 
 python3 - "$ENDPOINT" "$PARALLELISM" "$BATCH_SIZE" <<'PY'
 import sys
@@ -104,5 +104,11 @@ print(f"patched embedder: endpoint={endpoint} parallelism={parallelism} batch_si
 PY
 
 echo
-echo "grepai initialized. Index it with a search (the skill self-heals the watcher),"
-echo "or manually:  grepai watch --background"
+if grep -Eq '^[[:space:]]*engine[[:space:]]*:[[:space:]]*(v2|"v2"|'"'"'v2'"'"')([[:space:]]+#.*|[[:space:]]*)$' .grepai/config.yaml 2>/dev/null; then
+  echo "grepai initialized (engine: v2). The grepaid daemon indexes and keeps this repo"
+  echo "fresh automatically — no watcher to start. Run a search to register it, or check"
+  echo "\`grepai status\`."
+else
+  echo "grepai initialized. Index it with a search (the skill self-heals the watcher),"
+  echo "or manually:  grepai watch --background"
+fi

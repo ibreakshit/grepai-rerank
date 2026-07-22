@@ -14,6 +14,21 @@ DEFAULT_RERANK_ENDPOINT = os.environ.get(
 )
 DEFAULT_RERANK_MODEL = os.environ.get("GREPAI_RERANK_MODEL", "bge-reranker-v2-m3")
 
+# Reranking is OFF by default. The v2 daemon already returns semantic
+# (cosine-ranked) results, and the reranker adds latency + a GPU model for a
+# modest top-1 gain, so it is opt-in. Flip GREPAI_RERANK_ENABLED=1 (or
+# true/yes/on) — typically in ~/.config/grepai/embedding.env — to turn it back
+# on, or use --rerank / --no-rerank to override per call.
+_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def rerank_enabled(cli_override):
+    """Resolve the reranker switch: an explicit --rerank/--no-rerank flag wins;
+    otherwise GREPAI_RERANK_ENABLED decides; default is disabled."""
+    if cli_override is not None:
+        return cli_override
+    return os.environ.get("GREPAI_RERANK_ENABLED", "0").strip().lower() in _TRUTHY
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -37,6 +52,20 @@ def parse_args():
         help="Optional grepai project filter; can be repeated",
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON")
+    rr = parser.add_mutually_exclusive_group()
+    rr.add_argument(
+        "--rerank",
+        dest="rerank",
+        action="store_true",
+        default=None,
+        help="Force reranking on for this call (default: GREPAI_RERANK_ENABLED, off)",
+    )
+    rr.add_argument(
+        "--no-rerank",
+        dest="rerank",
+        action="store_false",
+        help="Force reranking off for this call",
+    )
     return parser.parse_args()
 
 
@@ -195,6 +224,12 @@ def main():
     results = run_grepai(args)
     if not results:
         emit_json(args.query, [], "grepai") if args.json else emit_text(args.query, [], "grepai")
+        return
+
+    # Reranker disabled (the default): return grepai's native semantic order.
+    if not rerank_enabled(args.rerank):
+        final = results[: max(args.limit, 0)]
+        emit_json(args.query, final, "grepai") if args.json else emit_text(args.query, final, "grepai")
         return
 
     source = "reranker"

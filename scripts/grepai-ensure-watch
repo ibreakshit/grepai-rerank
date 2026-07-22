@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # grepai-ensure-watch — lazy self-heal for the grepai watcher.
 #
-# Run before a search so the index is fresh at search time. For the current repo
+# Run by grepai-rerank AFTER each search (search-first) so the index is fresh for
+# the NEXT search, without this competing with the current one. For the current repo
 # it ensures a watcher is running: starts one if down, revives a stale pidfile,
 # and restarts a hung watcher (one whose index has stopped keeping up with file
 # changes). It probes the embedding/rerank gateway ONCE; if unreachable it prints
@@ -22,6 +23,18 @@ set -uo pipefail   # NOT -e: never abort the caller's search
 
 [[ "${GREPAI_NO_AUTO_WATCH:-0}" == "1" ]] && exit 0
 [[ -d .grepai ]] || exit 0   # not a grepai repo; nothing to do
+
+# engine:v2 repos are daemon-managed: the grepaid host daemon watches every
+# registered repo (fsnotify + auto-reconcile), and `grepai watch --background`
+# is intercepted with an error there. A v1 watcher must NEVER be spawned on a
+# v2 repo — freshness is already automatic.
+# Exact YAML-scalar match: the value must be v2 (bare, or "v2"/'v2' quoted),
+# followed only by end-of-line or a whitespace-preceded comment. Rejects v20,
+# v2beta, v2#beta (a bare scalar, since a YAML comment needs leading space),
+# and unbalanced quotes.
+if grep -Eq '^[[:space:]]*engine[[:space:]]*:[[:space:]]*(v2|"v2"|'"'"'v2'"'"')([[:space:]]+#.*|[[:space:]]*)$' .grepai/config.yaml 2>/dev/null; then
+  exit 0
+fi
 
 # Self-sufficient config load — works whether called via grepai-rerank or directly.
 # The watcher daemon requires OPENAI_API_KEY specifically (not GREPAI_API_KEY).
